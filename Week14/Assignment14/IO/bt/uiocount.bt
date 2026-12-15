@@ -1,0 +1,18 @@
+#!/usr/bin/env bpftrace
+/*
+ * uiocount.bt: system calls and io_uring work while one command runs (Level 1)
+ * usage: sudo bpftrace bt/uiocount.bt <comm> -c '<command>'
+ *        <comm> is the process name to count: uiobench or fio
+ *
+ *   syscalls        target PID and any additional processes named <comm>
+ *   io_uring_enter  the io_uring system calls among them
+ *   pread64         the pread system calls among them (psync, thread pool)
+ *   The io_uring tracepoints below are system-wide. Avoid other io_uring workloads.
+ *   submit_req      requests io_uring started, by submitter (iou-sqp-<pid> with SQPOLL)
+ *   iowq            requests io_uring could not finish inline and gave to an io-wq worker
+ */
+tracepoint:raw_syscalls:sys_enter            /(pid == cpid || comm == str($1))/ { @syscalls = count(); }
+tracepoint:syscalls:sys_enter_io_uring_enter /(pid == cpid || comm == str($1))/ { @io_uring_enter = count(); }
+tracepoint:syscalls:sys_enter_pread64        /(pid == cpid || comm == str($1))/ { @pread64 = count(); }
+tracepoint:io_uring:io_uring_submit_req                        { @submit_req[comm] = count(); }
+tracepoint:io_uring:io_uring_queue_async_work                  { @iowq = count(); }

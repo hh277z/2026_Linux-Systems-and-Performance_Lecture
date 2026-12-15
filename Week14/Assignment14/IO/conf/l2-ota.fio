@@ -1,0 +1,24 @@
+# Level 2, OTA + front: OTA writer keeps 4 x 512 KiB writes in flight, the front app reads 4 KiB 100 times a second
+[global]
+filename=/dev/nbd0
+direct=1
+ioengine=libaio
+lat_percentiles=1
+clat_percentiles=1
+time_based=1
+runtime=${L2_LIVE_SECS}
+
+[ota]
+rw=write
+bs=512k
+iodepth=4
+offset=256m
+size=256m
+
+[front]
+rw=randread
+bs=4k
+iodepth=1
+offset=0
+size=64m
+rate_iops=100
