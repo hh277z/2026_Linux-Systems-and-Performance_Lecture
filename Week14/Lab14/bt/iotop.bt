@@ -1,0 +1,58 @@
+#!/usr/bin/env bpftrace
+/*
+ * iotop.bt - 장치로 가는 I/O를 보낸 process별로 세고, 읽기 request의 Q2D와 D2C를 잰다 (실습 3, 5)
+ * usage: sudo bpftrace bt/iotop.bt <dev> <seconds>
+ *
+ * block_bio_queue는 bio를 만든 process의 context에서 불리므로 comm이 I/O를 보낸 process다.
+ * (page cache를 거친 쓰기는 나중에 kworker가 보내므로 kworker로 보인다)
+ * rwbs의 첫 글자로 읽기(R)와 쓰기(W)를 나눈다. journal의 flush(F로 시작) 등은 세지 않는다.
+ *   Q2D: bio가 들어온 뒤 driver로 넘어갈 때까지 (Linux 안의 대기)
+ *   D2C: driver로 넘어간 뒤 완료까지 (nbd, nbdkit, emmcsim)
+ */
+
+tracepoint:block:block_bio_queue
+/args->dev == $1/
+{
+    if (strncmp(args->rwbs, "R", 1) == 0) {
+        @read_kib[comm] = sum(args->nr_sector / 2);     // KEY process별 KiB
+        @read_bios[comm] = count();
+        @q[args->sector] = nsecs;
+    }
+    if (strncmp(args->rwbs, "W", 1) == 0) {
+        @write_kib[comm] = sum(args->nr_sector / 2);
+        @write_bios[comm] = count();
+    }
+}
+
+tracepoint:block:block_rq_issue
+/args->dev == $1/
+{
+    if (strncmp(args->rwbs, "R", 1) == 0) {
+        if (@q[args->sector]) {
+            @read_q2d_avg_ns = avg(nsecs - @q[args->sector]);
+            @read_q2d_max_us = max((nsecs - @q[args->sector]) / 1000);
+            $removed = delete(@q, args->sector);
+        }
+        @d[args->sector] = nsecs;
+    }
+}
+
+tracepoint:block:block_rq_complete
+/args->dev == $1 && @d[args->sector]/
+{
+    $us = (nsecs - @d[args->sector]) / 1000;
+    @read_d2c_us = hist($us);                           // KEY 읽기 request의 D2C 분포
+    @read_d2c_avg_us = avg($us);
+    $removed = delete(@d, args->sector);
+}
+
+interval:s:$2
+{
+    exit();
+}
+
+END
+{
+    clear(@q);
+    clear(@d);
+}

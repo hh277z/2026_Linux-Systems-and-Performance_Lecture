@@ -1,0 +1,52 @@
+#!/usr/bin/env bpftrace
+/*
+ * biolat.bt - 블록 계층의 시간을 Q2D와 D2C로 나눈다 (실습 1)
+ * usage: sudo bpftrace bt/biolat.bt <dev> <seconds>
+ *        dev = (major << 20) | minor, tools/lab.sh가 /dev/nbd0의 번호로 계산해 넘긴다
+ *
+ *   Q (block_bio_queue)     bio가 블록 계층에 들어온 시각
+ *   D (block_rq_issue)      request가 driver(nbd)로 넘어간 시각
+ *   C (block_rq_complete)   driver가 끝났다고 알린 시각
+ *   Q2D: Linux 블록 계층 안에서 기다린 시간 (merge, scheduler, tag 대기)
+ *   D2C: driver로 넘어간 뒤의 시간. nbd에서는 nbd 전송, nbdkit, emmcsim의 시간이 모두 들어 있다
+ * request의 시작 sector로 Q, D, C를 짝짓는다. 다른 bio에 merge된 bio는 Q2D에서 빠진다.
+ */
+
+tracepoint:block:block_bio_queue
+/args->dev == $1/
+{
+    @q[args->sector] = nsecs;
+}
+
+tracepoint:block:block_rq_issue
+/args->dev == $1/
+{
+    if (@q[args->sector]) {
+        $ns = nsecs - @q[args->sector];
+        @q2d_avg_ns = avg($ns);                         // KEY Linux 안의 대기 (ns)
+        @q2d_max_us = max($ns / 1000);
+        $removed = delete(@q, args->sector);
+    }
+    @d[args->sector] = nsecs;
+}
+
+tracepoint:block:block_rq_complete
+/args->dev == $1 && @d[args->sector]/
+{
+    $us = (nsecs - @d[args->sector]) / 1000;
+    @d2c_us = hist($us);                                // KEY driver로 넘어간 뒤의 분포 (us)
+    @d2c_avg_us = avg($us);
+    @reqs = count();
+    $removed = delete(@d, args->sector);
+}
+
+interval:s:$2
+{
+    exit();
+}
+
+END
+{
+    clear(@q);
+    clear(@d);
+}

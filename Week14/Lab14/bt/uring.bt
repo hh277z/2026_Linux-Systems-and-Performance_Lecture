@@ -1,0 +1,29 @@
+#!/usr/bin/env bpftrace
+/*
+ * uring.bt - fio가 I/O를 kernel에 넘기는 방법을 센다 (실습 2)
+ * usage: sudo bpftrace bt/uring.bt -c 'fio ...'
+ *
+ *   pread64         psync가 I/O 하나마다 부르는 system call
+ *   io_submit       libaio가 요청을 제출하는 system call
+ *   io_getevents    libaio가 완료를 거두거나 기다리는 system call (libaio 0.3.111 이후는 io_pgetevents)
+ *   io_uring_enter  io_uring에 쌓은 요청을 kernel에 알리거나 완료를 기다리는 system call
+ *   io_uring 이벤트는 시스템 전체 범위다. 다른 io_uring 작업을 멈추고 측정한다.
+ *   submit_req      io_uring이 처리를 시작한 요청 수. 누가 제출했는지(comm)로 나눈다.
+ *                   SQPOLL이면 kernel thread iou-sqp-<pid>가 제출한다.
+ *   iowq            바로 끝낼 수 없어 io-wq worker(iou-wrk-<pid>)로 넘어간 요청 수
+ *   complete        io_uring이 완료 queue에 넣은 요청 수
+ */
+
+BEGIN
+{
+    printf("uring.bt: -c로 실행한 fio가 끝나면 함께 끝난다\n");
+}
+
+tracepoint:syscalls:sys_enter_pread64        /comm == "fio"/ { @pread64 = count(); }
+tracepoint:syscalls:sys_enter_io_submit      /comm == "fio"/ { @io_submit = count(); }
+tracepoint:syscalls:sys_enter_io_getevents,
+tracepoint:syscalls:sys_enter_io_pgetevents  /comm == "fio"/ { @io_getevents = count(); }
+tracepoint:syscalls:sys_enter_io_uring_enter /comm == "fio"/ { @io_uring_enter = count(); }   // KEY 요청 몇 개마다 한 번 부르나
+tracepoint:io_uring:io_uring_submit_req                      { @submit_req[comm] = count(); }
+tracepoint:io_uring:io_uring_queue_async_work                { @iowq = count(); }                // KEY inline으로 못 끝낸 요청
+tracepoint:io_uring:io_uring_complete                        { @complete = count(); }

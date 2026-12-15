@@ -1,0 +1,147 @@
+#!/usr/bin/env bpftrace
+/*
+ * 실습 4b, 5a~5c에서 -c로 실행한 앱의 스레드별 대기를 분류한다.
+ * 사용 예: bash tools/lab.sh 4b
+ *
+ * 커널의 TGID는 프로세스 전체가 공유하고, PID는 각 스레드의 TID다.
+ * WSL의 사용자 공간 PID와 sched 이벤트의 커널 TID를 섞지 않는다.
+ * 시간은 µs로 합산한 뒤 ms로 출력한다. 같은 이름의 스레드는 합산한다.
+ */
+
+BEGIN
+{
+    @tracer_tgid = curtask->tgid;
+    printf("offwait.bt: -c로 실행한 앱이 끝나면 측정을 종료합니다.\n");
+}
+
+// 4b의 bash와 5의 taskset은 exec로 앱이 되므로 부모는 계속 bpftrace다.
+// 같은 이름으로 따로 실행 중인 앱은 제외한다.
+tracepoint:sched:sched_process_exec
+/comm == "applaunch" || comm == "frontui"/
+{
+    if (@tracer_tgid && curtask->real_parent->tgid == @tracer_tgid) {
+        @app_tgid = args->pid;
+    }
+}
+
+// 잠금 함수 안에서 S 상태로 잠들었는지 판별한다.
+uprobe:/lib/x86_64-linux-gnu/libc.so.6:pthread_mutex_lock
+/@app_tgid && curtask->tgid == @app_tgid/
+{
+    @inlock[curtask->pid] = 1;
+}
+
+uretprobe:/lib/x86_64-linux-gnu/libc.so.6:pthread_mutex_lock
+/@app_tgid && curtask->tgid == @app_tgid/
+{
+    @inlock[curtask->pid] = 0;
+}
+
+// 현재 실행 중인 시스템 호출을 기록한다. 복귀하면 이름을 비운다.
+tracepoint:syscalls:sys_enter_read
+/@app_tgid && curtask->tgid == @app_tgid/
+{ @sc[curtask->pid] = "read"; }
+
+tracepoint:syscalls:sys_enter_pread64
+/@app_tgid && curtask->tgid == @app_tgid/
+{ @sc[curtask->pid] = "pread64"; }
+
+tracepoint:syscalls:sys_enter_write
+/@app_tgid && curtask->tgid == @app_tgid/
+{ @sc[curtask->pid] = "write"; }
+
+tracepoint:syscalls:sys_enter_pwrite64
+/@app_tgid && curtask->tgid == @app_tgid/
+{ @sc[curtask->pid] = "pwrite64"; }
+
+tracepoint:syscalls:sys_enter_fsync
+/@app_tgid && curtask->tgid == @app_tgid/
+{ @sc[curtask->pid] = "fsync"; }
+
+tracepoint:syscalls:sys_enter_fdatasync
+/@app_tgid && curtask->tgid == @app_tgid/
+{ @sc[curtask->pid] = "fdatasync"; }
+
+tracepoint:syscalls:sys_enter_openat
+/@app_tgid && curtask->tgid == @app_tgid/
+{ @sc[curtask->pid] = "openat"; }
+
+tracepoint:raw_syscalls:sys_exit
+/@app_tgid && curtask->tgid == @app_tgid/
+{ @sc[curtask->pid] = ""; }
+
+tracepoint:sched:sched_switch
+{
+    // 전환 전에는 curtask가 CPU를 내놓는 스레드다.
+    if (@app_tgid && curtask->tgid == @app_tgid) {
+        $prev = args->prev_pid;
+        $state = args->prev_state & 0xff;
+        @off[$prev] = nsecs;
+        @why[$prev] = $state == 0 ? 1 : (($state & 2) ? 2 : (@inlock[$prev] ? 3 : 4));
+        @insc[$prev] = @sc[$prev];
+    }
+
+    // 다른 프로세스에서 앱으로 돌아오는 전환도 반드시 처리한다.
+    $next = args->next_pid;
+    $start = @off[$next];
+    if ($start) {
+        $why = @why[$next];
+        $wake = @woke[$next];
+        if ($why == 1 || $wake < $start) {
+            // 선점 또는 wakeup 누락 시 이 구간은 runq에 포함한다.
+            $wake = $start;
+        }
+        $blocked = ($wake - $start) / 1000;
+        if ($why == 2) {
+            // D 상태의 대기를 시스템 호출별로 모은다.
+            @io_ms[args->next_comm, @insc[$next]] = sum($blocked);
+            @io_n[args->next_comm, @insc[$next]] = count();
+        }
+        if ($why == 3) {
+            @lock_ms[args->next_comm] = sum($blocked);
+            @lock_n[args->next_comm] = count();
+        }
+        if ($why == 4) {
+            @other_ms[args->next_comm] = sum($blocked);
+        }
+        @runq_ms[args->next_comm] = sum((nsecs - $wake) / 1000);
+
+        // 이 구간은 한 번만 집계한다. why, insc는 다음 전환 때 덮어쓴다.
+        @off[$next] = 0;
+        @woke[$next] = 0;
+    }
+}
+
+// wakeup을 실행하는 쪽은 다른 프로세스일 수 있다. 깨어나는 TID를 본다.
+tracepoint:sched:sched_wakeup
+/@off[args->pid]/
+{
+    @woke[args->pid] = nsecs;
+}
+
+END
+{
+    if (!@app_tgid) {
+        printf("offwait.bt: 추적할 앱을 찾지 못했습니다. -c 명령과 sched_process_exec를 확인하세요.\n");
+    }
+    clear(@tracer_tgid);
+    clear(@app_tgid);
+    clear(@inlock);
+    clear(@sc);
+    clear(@insc);
+    clear(@off);
+    clear(@why);
+    clear(@woke);
+    print(@io_ms, 0, 1000);
+    print(@io_n);
+    print(@lock_ms, 0, 1000);
+    print(@lock_n);
+    print(@other_ms, 0, 1000);
+    print(@runq_ms, 0, 1000);
+    clear(@io_ms);
+    clear(@io_n);
+    clear(@lock_ms);
+    clear(@lock_n);
+    clear(@other_ms);
+    clear(@runq_ms);
+}
